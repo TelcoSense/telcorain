@@ -445,21 +445,6 @@ run_historic.py         Historic runner
 run_web.py              Web-triggered runner
 ```
 
----
-
-## Acknowledgements
-
-This output was financed through the project Precipitation Detection and Quantification System Based on
-Networks of Microwave Links (SS06020416), co-funded with state support from the Technology Agency of the
-Czech Republic under the Environment for Life Programme. The project was further funded within the National
-Recovery Plan from the European Recovery and Resilience Facility.
-
-<p align="center">
-  <img src="assets/tacr.png" alt="Technology Agency of the Czech Republic" height="64" />
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="assets/eu.png" alt="European Union" height="64" />
-</p>
-
 ## Custom Dataset Mode
 
 TelcoRain can now bypass MariaDB and InfluxDB for one-shot runs when `[data_source] mode`
@@ -545,6 +530,17 @@ python run_custom.py --config configs/config_openrainer.ini
 - The custom-data path can export a static CML inventory JSON for web-map reconstruction with `export_cml_metadata_json=True` under `[data_source]`.
 - The OpenRainER reference export writes separate radar-reference PNGs and a manifest so the web app can compare CML-derived maps with dataset reference products.
 
+---
 
+## Acknowledgements
 
+This output was financed through the project Precipitation Detection and Quantification System Based on
+Networks of Microwave Links (SS06020416), co-funded with state support from the Technology Agency of the
+Czech Republic under the Environment for Life Programme. The project was further funded within the National
+Recovery Plan from the European Recovery and Resilience Facility.
 
+<p align="center">
+  <img src="assets/tacr.png" alt="Technology Agency of the Czech Republic" height="64" />
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="assets/eu.png" alt="European Union" height="64" />
+</p>
