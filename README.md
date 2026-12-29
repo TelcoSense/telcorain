@@ -527,6 +527,17 @@ Logs and InfluxDB writes are unchanged.
 
 ## Important Realtime Notes
 
+The three windows under `[realtime]` have independent purposes.
+
+- `startup_window=7d` selects the initial InfluxDB lookback for `run_cli.py --first`.
+  It defaults to seven days even for older configs. For a different initial
+  lookback, set it explicitly to 1h, 3h, 4h, 6h, 12h, 1d, 2d, 7d, 14d or 30d.
+- `realtime_timewindow` controls subsequent iterations.
+- `retention_window=7d` controls file cleanup only. Any positive whole number
+  of hours or days is valid, including `90d`. The `clean_web` and `clean_raw`
+  switches still determine which files can be deleted.
+
+
 - Realtime map generation is append-only for newly detected timesteps.
 - The internal raw-data buffer can resync late samples, but already written older PNG/JSON outputs are not
   automatically regenerated.

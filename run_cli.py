@@ -1,4 +1,5 @@
 import os
+import re
 from warnings import simplefilter, filterwarnings
 
 filterwarnings(
@@ -23,6 +24,15 @@ os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 filterwarnings("ignore", category=FutureWarning)
 filterwarnings("ignore", category=DeprecationWarning)
 simplefilter(action="ignore", category=FutureWarning)
+
+
+def retention_delta(value):
+    """Cleanup can retain files longer than the supported Influx query windows."""
+    match = re.fullmatch(r"([1-9][0-9]*)([hd])", str(value))
+    if not match:
+        raise ValueError("retention_window must be positive hours or days, e.g. 12h or 90d")
+    count, unit = match.groups()
+    return timedelta(hours=int(count) * (24 if unit == "d" else 1))
 
 
 class TelcorainCLI:
@@ -56,6 +66,7 @@ class TelcorainCLI:
             self.config["realtime"]["realtime_timewindow"]
         ].total_seconds()
 
+        retention_delta(self.config["realtime"]["retention_window"])
         self.sql_man = SqlManager()
         self.influx_man = influx_man
         self.logger = logger
@@ -68,7 +79,7 @@ class TelcorainCLI:
         """
         Run the TelcoRain calculation in continuous loop.
 
-        If first is True, the first iteration uses retention_window instead of
+        If first is True, the first iteration uses startup_window instead of
         realtime_timewindow to save computation time.
         """
         if not is_influx_source(self.config):
@@ -78,10 +89,13 @@ class TelcorainCLI:
             return
 
         if first:
+            startup = self.config["realtime"].get("startup_window", "7d")
+            if startup not in self.delta_map:
+                raise ValueError(f"Unsupported startup_window: {startup}")
             try:
                 self._run_single_start(
-                    realtime_window=self.config["realtime"]["retention_window"],
-                    first_run_label="for first iteration on retention_window.",
+                    realtime_window=startup,
+                    first_run_label="for first iteration on startup_window.",
                 )
             except KeyboardInterrupt:
                 logger.info("Shutdown of the program...")
@@ -230,6 +244,7 @@ class TelcorainCLI:
             f"Grid if used: {self.config['interp']['grid_step_m']}",
             f"power {self.config['interp']['idw_power']}",
             f"Realtime window: {self.config['realtime']['realtime_timewindow']}",
+            f"Startup window: {self.config['realtime'].get('startup_window', '7d')}",
             f"Retention window: {self.config['realtime']['retention_window']}",
             f"Metadata refresh runs: {self.metadata_refresh_interval_runs}",
             f"CML quality filter: {self.config.get('cml_filter', {}).get('enabled', False)}",
@@ -341,7 +356,7 @@ class TelcorainCLI:
         so you see how many files are present.
         """
         retention_window = self.config["realtime"]["retention_window"]
-        threshold = current_time - self.delta_map[retention_window]
+        threshold = current_time - retention_delta(retention_window)
 
         total_deleted = 0
         total_kept = 0
@@ -442,7 +457,7 @@ if __name__ == "__main__":
         "--first",
         action="store_true",
         default=False,
-        help="Run with the retention_window first and then with realtime_timewindow.",
+        help="Run with startup_window first and then with realtime_timewindow.",
     )
 
     args = parser.parse_args()

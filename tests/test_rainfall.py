@@ -109,6 +109,24 @@ class RainfallTests(unittest.TestCase):
         self.assertGreater(result.R.values[0, 10], 0)
         self.assertTrue(np.isnan(result.R.values[0, 11]))
 
+    def test_independent_startup_and_retention(self):
+        from run_cli import TelcorainCLI, retention_delta
+        from datetime import timedelta
+
+        cli = TelcorainCLI.__new__(TelcorainCLI)
+        cli.config = {"data_source": {"mode": "influx"},
+                      "realtime": {"retention_window": "90d", "startup_window": "2d"}}
+        cli._run_single_start = Mock()
+        cli._run_realtime_loop = Mock()
+        cli.run(first=True)
+        self.assertEqual(cli._run_single_start.call_args.kwargs["realtime_window"], "2d")
+        del cli.config["realtime"]["startup_window"]
+        cli.run(first=True)
+        self.assertEqual(cli._run_single_start.call_args.kwargs["realtime_window"], "7d")
+        self.assertEqual(retention_delta("90d"), timedelta(days=90))
+        with self.assertRaises(ValueError):
+            retention_delta("0d")
+
     def test_realtime_output_rollover_and_cleanup(self):
         from run_cli import TelcorainCLI
 

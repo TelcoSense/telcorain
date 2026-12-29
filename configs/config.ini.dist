@@ -95,6 +95,9 @@ rx_flat_fraction=0.90
 
 [realtime]
 realtime_timewindow=1d
+; --first backfill only, independent of file cleanup
+startup_window=7d
+; File cleanup only, e.g. 90d or 12h
 retention_window=7d
 metadata_refresh_interval_runs=60 ; set 0 to disable periodic MariaDB metadata reload
 
