@@ -15,7 +15,7 @@ from telcorain.custom_data import is_influx_source
 from telcorain.database.influx_manager import influx_man
 from telcorain.database.sql_manager import SqlManager
 from telcorain.handlers import logger
-from telcorain.writer import Writer
+from telcorain.writer import Writer, realtime_product_dir
 from telcorain.calculation import Calculation
 from telcorain.helpers import create_config_dict, select_all_links
 
@@ -101,11 +101,7 @@ class TelcorainCLI:
         """Single startup iteration (for the `--first` mode)."""
         self._print_init_log_info()
 
-        links = self.sql_man.load_metadata(
-            min_length=self.config["cml"]["min_length"],
-            exclude_ids=self.config["cml"]["exclude_cmls"],
-            exclude_cmls_path=self.config["cml"].get("exclude_cmls_path"),
-        )
+        links = self._load_realtime_metadata()
         selected_links = select_all_links(links=links)
 
         start_time = datetime.now(tz=timezone.utc)
@@ -141,6 +137,7 @@ class TelcorainCLI:
             write_influx_intensities=self.config["setting"]["write_influx_intensities"],
             config=self.config,
             since_time=datetime.min.replace(tzinfo=timezone.utc),
+            realtime_output=True,
             is_historic=False,
         )
 
@@ -174,6 +171,10 @@ class TelcorainCLI:
                 "Cleanup: removed %d files, kept %d files", removed_files, kept_files
             )
 
+        # After startup, write every newly computed interval even after a delay.
+        if calculation.last_time is not None:
+            since_time = calculation.last_time.astype("datetime64[us]").item()
+
         # Fetch data and run calculation
         calculation.run(realtime_timewindow=realtime_timewindow)
 
@@ -186,6 +187,7 @@ class TelcorainCLI:
                 ],
                 config=self.config,
                 since_time=since_time,
+                realtime_output=True,
                 is_historic=False,
             )
         else:
@@ -215,8 +217,8 @@ class TelcorainCLI:
             f"MariaDB: {self.config['mariadb']['address']}:{self.config['mariadb']['port']}",
             f"InfluxDB: {self.config['influx2']['url']}",
             f"Output folders -- log: {self.config['directories']['logs']}",
-            f"web: {self.config['directories']['outputs_web']}",
-            f"raw: {self.config['directories']['outputs_raw']}",
+            f"web: {realtime_product_dir(self.config['directories'], 'outputs_web')}",
+            f"raw: {realtime_product_dir(self.config['directories'], 'outputs_raw')}",
         ]
 
         calc_info = [
@@ -355,7 +357,8 @@ class TelcorainCLI:
             if not folder.exists():
                 return 0, 0
 
-            for file_path in folder.glob("*"):
+            suffix = ".npy" if label == "raw" else ".png"
+            for file_path in folder.glob(f"[0-9][0-9][0-9][0-9]-[0-9][0-9]/[0-9][0-9]/*{suffix}"):
                 if not file_path.is_file():
                     continue
 
@@ -405,13 +408,13 @@ class TelcorainCLI:
             return deleted, kept
 
         # Raw folder
-        raw_dir = Path(self.config["directories"]["outputs_raw"])
+        raw_dir = realtime_product_dir(self.config["directories"], "outputs_raw")
         d_raw, k_raw = process_folder(raw_dir, clean_raw, "raw")
         total_deleted += d_raw
         total_kept += k_raw
 
         # Web folder
-        web_dir = Path(self.config["directories"]["outputs_web"])
+        web_dir = realtime_product_dir(self.config["directories"], "outputs_web")
         d_web, k_web = process_folder(web_dir, clean_web, "web")
         total_deleted += d_web
         total_kept += k_web

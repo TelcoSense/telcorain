@@ -59,9 +59,6 @@ def run_hist_calc(cfg: dict):
         results_id=0,
     )
 
-    # run the calculation
-    calculation.run()
-
     writer = Writer(
         influx_man=influx_man,
         write_influx_intensities=config["setting"]["write_influx_intensities"],
@@ -69,13 +66,7 @@ def run_hist_calc(cfg: dict):
         is_web=True,
     )
 
-    writer.push_results(
-        rain_grids=calculation.rain_grids,
-        x_grid=calculation.x_grid,
-        y_grid=calculation.y_grid,
-        calc_dataset=calculation.calc_data_steps,
-        rain_grids_sum=calculation.rain_grids_sum,
-    )
+    writer.write_historic_run(calculation)
 
 
 if __name__ == "__main__":

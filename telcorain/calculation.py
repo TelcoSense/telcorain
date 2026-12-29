@@ -1,15 +1,14 @@
-from datetime import datetime
+from datetime import timedelta
 from typing import Optional
 
 import numpy as np
-import pandas as pd
 import xarray as xr
 
 from telcorain.database.influx_manager import InfluxManager
 from telcorain.handlers import logger
 from telcorain.custom_data import is_influx_source, load_calc_data_for_source
 from telcorain.cml_filter import CmlQualityFilter
-from telcorain.dataprocessing import RealtimeInfluxBuffer
+from telcorain.dataprocessing import RealtimeInfluxBuffer, convert_to_link_datasets
 from telcorain.procedures.exceptions import (
     ProcessingException,
     RaincalcException,
@@ -58,7 +57,7 @@ class Calculation:
         self.x_grid: Optional[np.ndarray] = None
         self.y_grid: Optional[np.ndarray] = None
         self.calc_data_steps: Optional[xr.Dataset] = None
-        self.last_time: np.datetime64 = np.datetime64(datetime.min)
+        self.last_time: Optional[np.datetime64] = None
         self.realtime_buffer = RealtimeInfluxBuffer()
         self.force_data_refresh = False
         self.results_streamed = False
@@ -79,6 +78,12 @@ class Calculation:
         """
         Unified RUN function that behaves either like realtime or historic calculation.
         """
+
+        # A failed iteration must never expose the previous iteration's maps.
+        self.rain_grids = []
+        self.rain_grids_sum = []
+        self.calc_data_steps = None
+        self.results_streamed = False
 
         if self.is_historic:
             log_run_id = "Historic run"
@@ -125,6 +130,9 @@ class Calculation:
         # 1. LOAD DATA FROM THE CONFIGURED SOURCE
         # =====================================================================
         try:
+            if is_influx_source(self.config) and not any(self.selection.values()):
+                logger.warning("[%s] No eligible CMLs remain.", log_run_id)
+                return
             source_bundle = load_calc_data_for_source(
                 influx_man=self.influx_man,
                 config=self.config,
@@ -153,9 +161,14 @@ class Calculation:
             df_time_max = source_bundle.time_max
 
         except ProcessingException:
+            if self.is_historic:
+                raise
             return
 
         # =====================================================================
+        # Quality masks apply only to the Influx-backed datasets.
+        self.cml_quality_filter.mask_periods(calc_data)
+
         # 1b. Optional: compute *custom* CNN wet/dry on 30 s data, then map to 10 min
         # =====================================================================
         try:
@@ -164,13 +177,16 @@ class Calculation:
                 from telcorain.procedures.wet_dry.cnn_resample import (
                     compute_wet_mask_10min_from_30s,
                 )
-                import pandas as pd
 
                 # If bounds not available, fall back to config range.
                 start_utc = (df_time_min.to_pydatetime() if df_time_min is not None else self.config["time"]["start"])
                 end_utc = (df_time_max.to_pydatetime() if df_time_max is not None else self.config["time"]["end"])
 
-                # Query 30 s data just for wet/dry classification.
+                # Include the main interval ending at the first timestamp.
+                step = int(self.config["time"]["step"])
+                if df_time_min is not None:
+                    start_utc -= timedelta(minutes=step)
+
                 df30 = self.influx_man.query_units_seconds(
                     ips=ips,
                     start=start_utc,
@@ -205,6 +221,7 @@ class Calculation:
                             sample_size=60,
                             threshold=0.5,
                             target_rule="max",
+                            target_minutes=step,
                             fillna_dry=True,
                         )
 
@@ -226,7 +243,10 @@ class Calculation:
                 ips=ips,
                 log_run_id=log_run_id,
             )
+            self.cml_quality_filter.mask_periods(calc_data, after_calculation=True)
         except RaincalcException:
+            if self.is_historic:
+                raise
             return
 
         # =====================================================================
@@ -269,6 +289,8 @@ class Calculation:
                 ) = result
 
         except RainfieldsGenException:
+            if self.is_historic:
+                raise
             return
 
         # =====================================================================
@@ -299,6 +321,9 @@ class Calculation:
         """
         self.links = links
         self.selection = self.cml_quality_filter.apply_known_exclusions(selection)
+        if self.cml_quality_filter.enabled():
+            # A reassigned address or model invalidates the previous decision.
+            self.cml_quality_filter.retry_scan = True
 
         if reset_realtime_buffer:
             self.realtime_buffer = RealtimeInfluxBuffer()

@@ -486,12 +486,9 @@ def create_config_dict(path: str, format: bool = True) -> dict:
         cfg[section] = {k: cast_value(v) for k, v in parser.items(section)}
 
     if format:
-        cfg["time"]["start"] = datetime.fromisoformat(cfg["time"]["start"]).replace(
-            tzinfo=timezone.utc
-        )
-        cfg["time"]["end"] = datetime.fromisoformat(cfg["time"]["end"]).replace(
-            tzinfo=timezone.utc
-        )
+        for key in ("start", "end"):
+            value = cfg["time"][key].replace("Z", "+00:00")
+            cfg["time"][key] = ensure_utc(datetime.fromisoformat(value))
 
     return cfg
 

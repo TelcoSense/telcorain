@@ -40,8 +40,7 @@ def get_rain_rates(
 
     try:
         logger.debug("[%s] Smoothing signal data...", log_run_id)
-        count = 0
-        links_to_delete: list[Dataset] = []
+        retained = []
 
         # ------------------------------------------------------------------
         # 1) Pre-processing: smoothing + temp correlation / compensation
@@ -57,39 +56,15 @@ def get_rain_rates(
 
             link["trsl"] = link.tsl - link.rsl
 
-            link["temperature_rx"] = link.temperature_rx.astype(float).interpolate_na(
-                "time", method="linear"
-            )
-            link["temperature_tx"] = link.temperature_tx.astype(float).interpolate_na(
-                "time", method="linear"
-            )
-
-            current_link += 1
-            count += 1
-
-            if config["temp"]["is_temp_filtered"]:
-                temperature_compensation.pearson_correlation(
-                    count=count,
-                    ips=ips,
-                    curr_link=current_link,
-                    link_todelete=links_to_delete,
-                    link=link,
-                    spin_correlation=config["temp"]["correlation_threshold"],
+            if config["temp"]["is_temp_filtered"] or config["temp"]["is_temp_compensated"]:
+                link["temperature_tx"] = link.temperature_tx.astype(float).interpolate_na(
+                    "time", method="linear"
                 )
-
-            if config["temp"]["is_temp_compensated"]:
-                temperature_compensation.compensation(
-                    count=count,
-                    ips=ips,
-                    curr_link=current_link,
-                    link=link,
-                    spin_correlation=config["temp"]["correlation_threshold"],
-                )
-
+            if temperature_compensation.apply_temperature_correction(link, config["temp"]):
+                retained.append(link)
             current_link += 1
 
-        for link in links_to_delete:
-            calc_data.remove(link)
+        calc_data = retained
 
         # ------------------------------------------------------------------
         # 2) Wet / Dry classification
@@ -185,7 +160,7 @@ def get_rain_rates(
             )
 
             link["A_rain"] = link.trsl - link.baseline
-            link["A_rain"] = link["A_rain"].where(link["A_rain"] >= 0, 0)
+            link["A_rain"] = link["A_rain"].clip(min=0)
 
             if config["waa"]["waa_method"] == "schleiss":
                 delta_t = 60 / ((60 / config["time"]["step"]) * 60)
@@ -212,11 +187,13 @@ def get_rain_rates(
                     L_km=float(link.length),
                     A_max=2.2,
                 )
+            elif config["waa"]["waa_method"] == "none":
+                link["waa"] = 0.0
             else:
-                link["waa"] = link["A_rain"].where(link["A_rain"] >= 0, 0)
+                raise ValueError(f"Unknown waa_method: {config['waa']['waa_method']}")
 
             link["A"] = link.A_rain - link["waa"]
-            link["A"] = link["A"].where(link["A"] >= 0, 0)
+            link["A"] = link["A"].clip(min=0)
 
             link["R"] = calc_R_from_A(
                 A=link.A,
@@ -237,7 +214,7 @@ def get_rain_rates(
 
         return calc_data
 
-    except BaseException as error:
+    except Exception as error:
         bad_link = None
         if 0 <= current_link < len(calc_data):
             bad_link = calc_data[current_link]

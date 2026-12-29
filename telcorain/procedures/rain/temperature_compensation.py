@@ -1,131 +1,35 @@
 import numpy as np
-import pandas as pd
 
 from telcorain.handlers import logger
-from telcorain.helpers import measure_time
 
 
-@measure_time
-def compensation(count, ips, curr_link, link, spin_correlation):
+def apply_temperature_correction(link, config):
+    """Return False for excluded links. Fit only paired, finite observations."""
+    if not (config["is_temp_filtered"] or config["is_temp_compensated"]):
+        return True
 
-    # spin_correlation is the set value of the correlation from which the compensation algorithm is performed
+    signal = link.trsl.values.copy()
+    temperature = link.temperature_tx.values
+    pairs = []
+    correlations = []
+    for trsl, temp in zip(signal, temperature):
+        valid = np.isfinite(trsl) & np.isfinite(temp)
+        x, y = temp[valid], trsl[valid]
+        # Preserve the requirement for usable correlations on both channels.
+        if x.size < 2 or np.ptp(x) == 0 or np.ptp(y) == 0:
+            return True
+        pairs.append((x, y))
+        correlations.append(np.corrcoef(x, y)[0, 1])
 
-    # Defining variables to work with
-    trsl_orig = np.array(link["trsl"])
-    temperature_tx = np.array(link["temperature_tx"])
-    fixed_temperature = 21
+    if not any(abs(r) >= config["correlation_threshold"] for r in correlations):
+        return True
+    if config["is_temp_filtered"]:
+        logger.debug("Temperature filter excluded CML %s", link.cml_id.item())
+        return False
 
-    b_trsl_array = trsl_orig[0]
-    b_temptx_array = temperature_tx[0]
-
-    a_trsl_array = trsl_orig[1]
-    a_temptx_array = temperature_tx[1]
-
-    # Calculation of the Pearson correlation index for side A
-    pcctrsl_a = pd.Series(b_trsl_array).corr(pd.Series(b_temptx_array))
-    logger.debug(
-        "Correlation 'A(rx)_B(tx)' for link %d IP: %s %.3f",
-        count,
-        ips[curr_link - 1],
-        pcctrsl_a,
-    )
-
-    # Calculation of the Pearson correlation index for side B
-    pcctrsl_b = pd.Series(a_trsl_array).corr(pd.Series(a_temptx_array))
-    logger.debug(
-        "Correlation 'B(rx)_A(tx)' for link %d IP: %s %.3f",
-        count,
-        ips[curr_link],
-        pcctrsl_b,
-    )
-
-    if not (np.isnan(pcctrsl_a) or np.isnan(pcctrsl_b)):
-        if ((pcctrsl_a >= spin_correlation) or (pcctrsl_a <= -spin_correlation)) or (
-            (pcctrsl_b >= spin_correlation) or (pcctrsl_b <= -spin_correlation)
-        ):
-            logger.debug(
-                "Temperature compensated link - Number: %d for IP_A: %s and IP_B: %s; "
-                "Correlation: IP_A %.3f and IP_B %.3f",
-                count,
-                ips[curr_link - 1],
-                ips[curr_link],
-                pcctrsl_a,
-                pcctrsl_b,
-            )
-            coeficient_ab, bb = np.polyfit(b_temptx_array, b_trsl_array, 1)
-
-            trsl_corig_b = trsl_orig[0] - coeficient_ab * (
-                temperature_tx[0] - fixed_temperature
-            )
-            trsl_compensated_b = np.where(
-                temperature_tx[0] < fixed_temperature, trsl_orig[0], trsl_corig_b
-            )
-
-            trsl_orig[0] = trsl_compensated_b
-
-            coeficient_ba, bb = np.polyfit(a_temptx_array, a_trsl_array, 1)
-
-            trsl_corig_a = trsl_orig[1] - coeficient_ba * (
-                temperature_tx[1] - fixed_temperature
-            )
-            trsl_compensated_a = np.where(
-                temperature_tx[1] < fixed_temperature, trsl_orig[1], trsl_corig_a
-            )
-
-            trsl_orig[1] = trsl_compensated_a
-
-            # Saving corrected values to link['trsl']
-            link["trsl"] = (["channel_id", "time"], trsl_orig)
-    else:
-        pass
-
-
-@measure_time
-def pearson_correlation(count, ips, curr_link, link_todelete, link, spin_correlation):
-
-    # spin_correlation is the set value of the correlation from which the compensation algorithm is performed
-
-    # Defining variables to work with
-    trsl = link["trsl"]
-    temperature_tx = np.array(link["temperature_tx"])
-
-    b_trsl_array = trsl[0]
-    b_temptx_array = temperature_tx[0]
-
-    a_trsl_array = trsl[1]
-    a_temptx_array = temperature_tx[1]
-
-    # Calculation of the Pearson correlation index for side A
-    pcctrsl_a = pd.Series(b_trsl_array).corr(pd.Series(b_temptx_array))
-    logger.debug(
-        "Correlation 'A(rx)_B(tx)' for link %d IP: %s %.3f",
-        count,
-        ips[curr_link - 1],
-        pcctrsl_a,
-    )
-
-    # Calculation of the Pearson correlation index for side B
-    pcctrsl_b = pd.Series(a_trsl_array).corr(pd.Series(a_temptx_array))
-    logger.debug(
-        "Correlation 'B(rx)_A(tx)' for link %d IP: %s %.3f",
-        count,
-        ips[curr_link],
-        pcctrsl_b,
-    )
-
-    if not (np.isnan(pcctrsl_a) or np.isnan(pcctrsl_b)):
-        if ((pcctrsl_a >= spin_correlation) or (pcctrsl_a <= -spin_correlation)) or (
-            (pcctrsl_b >= spin_correlation) or (pcctrsl_b <= -spin_correlation)
-        ):
-            logger.debug(
-                "Removed link due to high correlation - Number: %d for IP_A: %s and IP_B: %s;"
-                "Correlation: IP_A %.3f and IP_B %.3f",
-                count,
-                ips[curr_link - 1],
-                ips[curr_link],
-                pcctrsl_a,
-                pcctrsl_b,
-            )
-            link_todelete.append(link)
-    else:
-        pass
+    for trsl, temp, (x, y) in zip(signal, temperature, pairs):
+        slope = np.polyfit(x, y, 1)[0]
+        warm = np.isfinite(temp) & (temp >= 21)
+        trsl[warm] -= slope * (temp[warm] - 21)
+    link["trsl"] = (link.trsl.dims, signal)
+    return True

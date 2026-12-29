@@ -181,8 +181,7 @@ def cml_suppress_extremes_std(cml: pd.DataFrame, window_size=10, std_threshold=5
         rolling_std = cml[trsl].rolling(window=window_size, center=True).std()
 
         # Fill NaN values at the edges
-        rolling_std.fillna(method="bfill", inplace=True)
-        rolling_std.fillna(method="ffill", inplace=True)
+        rolling_std = rolling_std.bfill().ffill()
 
         # drop values with STD above the threshold
         cml[trsl] = cml[trsl].where(np.abs(rolling_std) < std_threshold)
@@ -311,8 +310,8 @@ def subtract_trsl_median(cml: pd.DataFrame):
     Returns
     cml: Pandas.DataFrame, containing cml data and reference WD
     """
-    cml["med_A"] = cml.trsl_A.rolling(window=10000, center=True).median()
-    cml["med_B"] = cml.trsl_B.rolling(window=10000, center=True).median()
+    cml["med_A"] = cml.trsl_A.rolling(window=10000, center=True, min_periods=1).median()
+    cml["med_B"] = cml.trsl_B.rolling(window=10000, center=True, min_periods=1).median()
 
     # cml = cml.interpolate(axis=0, method="linear", limit_direction="both")
 
@@ -464,8 +463,7 @@ def cml_temp_extremes_std(cml: pd.DataFrame):
     for temp in ["temperature_rx", "temperature_tx"]:
         temp_std = cml[temp].rolling(window=10, center=True).std()
         # Fill NaN values at the edges
-        temp_std.fillna(method="bfill", inplace=True)
-        temp_std.fillna(method="ffill", inplace=True)
+        temp_std = temp_std.bfill().ffill()
 
         # drop values with STD above the threshold
         cml[temp] = cml[temp].where(np.abs(temp_std) < 2.0)

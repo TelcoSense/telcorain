@@ -1,5 +1,7 @@
 ﻿# TelcoRain
 
+**Version 0.1.0**
+
 TelcoRain is a Python pipeline for estimating rainfall from commercial microwave link (CML) data.
 It reads link metadata from MariaDB, reads telemetry from InfluxDB, classifies wet and dry periods,
 estimates rainfall intensity on each link, interpolates the link values to spatial grids, and exports
@@ -17,7 +19,7 @@ The output is used in the [TelcoSense platform](https://telcosense.cz/rain).
 - Loads CML metadata from MariaDB.
 - Loads signal time series from InfluxDB 2.x.
 - Builds per-link datasets from the raw IP-based telemetry.
-- Performs optional wet/dry detection.
+- Classifies wet and dry periods with rolling statistics or a CNN.
 - Applies optional temperature filtering or compensation.
 - Computes rainfall intensity `R` in mm/h.
 - Computes optional rolling hour-sum rainfall in mm.
@@ -118,7 +120,14 @@ Historic mode is intended for:
 - web-driven custom jobs
 
 Historic runs use the full requested interval and can include warm-up samples for rolling windows and
-CNN-based wet/dry workflows.
+CNN-based wet/dry workflows. The example at the bottom of `run_historic.py` overrides the
+dates, link selection and output folder. Review those values before starting a backfill.
+
+Historic and web runs write batches of 24 maps by default. Change
+`[historic].flush_every_timesteps` to tune memory use, or set it to `0` to keep all maps in
+memory until the end. Batching limits grid memory only. Link time series still span the
+full request, so rolling totals continue across batches. Earlier batches remain on disk
+if a later batch fails.
 
 ### Web mode
 
@@ -160,8 +169,7 @@ python run_custom.py --config configs/config_openrainer.ini --cfg "{\"time\":{\"
 
 - Conda or Miniconda
 - Python 3.10
-- InfluxDB 2.x
-- MariaDB
+- InfluxDB 2.x and MariaDB for database-backed runs
 
 ### Create the environment
 
@@ -193,6 +201,10 @@ Then create:
 configs/config.ini
 ```
 
+The logging and database modules read this file at import time, including when you
+pass a different file to `run_custom.py`. The bundled example can run offline with a
+local copy of the template and both InfluxDB write options disabled.
+
 The most important sections are:
 
 - `[influx2]`: InfluxDB URL, token, organization, and buckets.
@@ -213,9 +225,9 @@ The most important sections are:
 
 ---
 
-## Optional Cython Build
+## Build the Cython extension
 
-The project includes an optimized color-mapping implementation in `telcorain/cython/`.
+The writer imports `telcorain.cython.raincolor` at startup. Build it from the repository root before running any entry point or the tests.
 
 On Linux, install build tools first:
 
@@ -231,6 +243,21 @@ python telcorain/cython/setup.py build_ext --inplace
 ```
 
 ---
+
+## Offline checks
+
+Run these commands from the repository root after configuration and the Cython build.
+
+```bash
+python -m unittest discover -s tests -v
+python run_custom.py --config configs/config_pycomlink_example.ini
+```
+
+The tests cover time alignment, rainfall accumulation, batched interpolation, the Czech
+polygon mask, temperature handling, CNN inference and output formatting. Database
+operations use test doubles. The second command processes the bundled dataset and
+writes to the example output directories. Neither check measures agreement with
+Czech rain gauges or radar.
 
 ## Running The Project
 
@@ -311,33 +338,74 @@ This design allows the number of active CMLs to change over time without assumin
 
 ### CML quality filter
 
-The optional `[cml_filter]` section validates selected MariaDB links against the telemetry that is actually available in InfluxDB.
+The template enables `[cml_filter]` for InfluxDB runs. Realtime checks the previous
+14 days at startup, every 144 runs (daily at a 10-minute cadence), and after metadata
+changes. A failed or empty realtime read keeps the previous selection and schedules
+a retry. The first run has only the configured selection to fall back on. Each
+successful scan can readmit recovered links. Static exclusions in
+`[cml].exclude_cmls_path` remain separate. Set `[cml_filter].enabled=False` to skip
+the scan. Custom datasets skip this filter.
 
-When enabled:
+Historic jobs screen the requested period. The scan uses the last observation per
+field per completed UTC hour. Requests shorter than a day use the calculation step
+for coverage and channel checks. Rainfall calculations still use interval means.
 
-- historic Influx runs inspect the selected CMLs before every calculation
-- realtime CLI runs inspect on startup when `run_realtime_at_start=True`
-- realtime CLI then repeats every `realtime_interval_runs`, usually `1000`
-- rejected CML IDs are kept in memory and masked out of the active selection until a later scan accepts them again
+The rules adapt the signal checks from `cml_data_analysis/filter_rules.json` and
+`experiments/05_filtering.md`. The temperature study's annual exclusion list and
+temperature-only criteria do not apply to this screen.
 
-The filter rejects links with missing endpoint IP data, low valid RSL coverage, implausible RSL/TSL values, or unusable `trsl = tsl - rsl` quality. Tune the thresholds in `[cml_filter]` if your network has a different signal-level range.
+| Evidence | Default action |
+| --- | --- |
+| Missing endpoint, identical addresses, or no matching SQL radio family | Reject the link |
+| Duplicate RX, TX or MSE samples, mixed RX families or multiple RX/MSE interfaces | Mask the affected UTC day |
+| RX outside ?110 to ?10 dBm after Summit sign correction, or Ceragon RX or MSE at or below ?99 | Mask the paired interval |
+| Fewer than 18 jointly valid hours in a full UTC day | Mask the day |
+| At least four adjacent hourly jumps of 6 dB or more, or median absolute step above 2.5 dB | Mask the noisy day. Gaps and midnight break comparisons |
+| At least 10 well-sampled days on a side | Reject blocks with at least 20% noisy days, 50% days spanning at least 8 dB, or 90% completely flat days |
+| At least 14 full days in a block | Require 70% clean full days |
 
-Technology-specific sections such as `[cml_filter:ceragon_ip_50]` override the global thresholds for that technology. Static invalid CML IDs should normally live in the CML metadata exclusion file configured by `cml.exclude_cmls_path`, for example `cml_info/invalid_cmls.csv`, so they are removed before Influx queries.
+Long windows use approximately equal blocks of up to 31 UTC days. Both endpoints
+and their overlap must each cover at least half the scan. The default minimum is
+12 samples, capped at the number of requested bins. At least one direction must
+pass the TX and attenuation checks. Failed directions are excluded from the channel
+mean. A single deep fade does not by itself trigger the noise rule.
+
+The existing rainfall estimator requires RX above ?70 dBm. The filter masks
+unusable input samples again after signal interpolation. New samples between scans
+receive the base RX check. The hourly scan cannot catch every short fault or
+retroactively update published maps. Review the logged rejection counts and compare
+storm coverage against radar before tuning thresholds. Technology-specific overrides
+such as `[cml_filter:ceragon_ip_50]` still take precedence. Review older overrides
+when migrating, especially raw Summit RX limits.
+
+#### Reproduce the offline signal check
+
+With the analysis checkout and cached outputs in a sibling directory, run
+
+```bash
+python check_cml_filter.py --analysis ../cml_data_analysis
+```
+
+The check uses stable, supported pairs from 22 June through 5 July 2026 UTC. With
+the template settings, 771 of 951 links passed using the archived SQL model.
+Substituting the observed family for diagnostic purposes gave 886 passes. The
+archive lacks TX power, so this check uses the optional-TX fallback. These counts
+describe that inventory and period only. Production runs use the configured SQL
+metadata and current telemetry.
 
 ---
 
 ## Wet/Dry Detection
 
-Wet/dry detection is optional and configurable.
-
-Supported paths include:
-
-- simple thresholding
-- rolling standard deviation logic
-- CNN or MLP-based inference
-- custom 30-second CNN preprocessing path for higher-resolution wet/dry classification
-
-The relevant parameters live in `[wet_dry]`.
+With `[wet_dry].is_mlp_enabled=False`, the classifier compares a rolling standard
+deviation with `wet_dry_deviation`. Setting the flag to `True` selects the CNN path.
+Use `cnn_model=polz` for the Polz model or `cnn_model=ours` with the filename in
+`cnn_model_name` for the custom model. The latter uses a separate 30-second query
+for InfluxDB runs and maps the segment predictions to the base intervals.
+The custom CNN groups 60 samples into a 30-minute segment, working back from the
+latest observation. A partial segment at the start is treated as dry. A different
+window end can change the segment boundaries and predictions. Use the same end
+time when comparing runs.
 
 ---
 
@@ -353,7 +421,14 @@ For each link and time step, the pipeline:
 
 If a link has two channels, the downstream spatial interpolation uses the mean channel value.
 
-Supported WAA methods are configured in `[waa]`.
+Set `[waa].waa_method` to `pastorek`, `leijnse`, `schleiss` or `none`.
+The last option disables wet antenna correction. Unknown names raise an error.
+
+Timestamps are UTC interval ends. A naive configuration date means UTC, and explicit
+offsets are converted to UTC. The output interval must be a positive multiple of
+`[time].step` in minutes. For example, with 10-minute inputs and 30-minute outputs,
+the 12:30 map averages 12:10, 12:20 and 12:30. Coarser output skips incomplete
+intervals at the edges of the requested data.
 
 ---
 
@@ -362,7 +437,14 @@ Supported WAA methods are configured in `[waa]`.
 If `[hour_sum].enabled = true`, the pipeline also computes rolling accumulated rainfall over the configured
 window, typically 60 minutes.
 
-This produces `R_hour_sum` in millimeters and can be:
+Use a positive `window_minutes` divisible by `output_step`. Each link contributes its
+channel-mean rate multiplied by `output_step / 60`. Totals use elapsed time and
+remain missing during warm-up or when all observations are missing. Partially
+observed windows sum available steps, so gaps can underestimate accumulation.
+`[setting].dry_as_nan=True` excludes zero values from both interpolations while
+preserving measured zeros in the link totals.
+
+The resulting `R_hour_sum` in millimeters can be:
 
 - rendered to PNG
 - written to JSON
@@ -404,7 +486,42 @@ Depending on configuration, the pipeline can produce:
 - InfluxDB link-level time series
 - log files
 
-Main output folders are configured under `[directories]`.
+Main output folders are configured under `[directories]`. For both intensity and
+accumulation maps, `[directories].save_web` controls PNGs and
+`[setting].output_json_info` controls frame JSON independently.
+
+### Realtime output layout
+
+`run_cli.py` (including its `--first` startup batch) creates folders using
+each frame's **UTC timestamp**. A batch that crosses midnight writes to
+both dates. The example below shows all five products when enabled.
+
+```text
+images/
+  outputs_web/2026-12/29/*.png
+  outputs_json/2026-12/29/*.json
+  outputs_raw/2026-12/29/*.npy
+  outputs_sum/2026-12/29/*.png
+  outputs_sum_json/2026-12/29/*.json
+```
+
+Set `output_root` in the existing `[directories]` section of `configs/config.ini`.
+
+```ini
+[directories]
+output_root=images
+```
+
+The default is `images` relative to the working directory. Absolute roots
+such as `F:\data\telcorain\images` and `/mnt/data/telcorain/images` also work.
+The existing `outputs_*` settings name the product folders. An absolute
+product path overrides the root and still receives the UTC date folders.
+
+`save_raw` enables NPY grids. Accumulations require `[hour_sum] enabled=True`.
+Retention applies to dated intensity PNGs and raw NPYs according to
+`clean_web` and `clean_raw`. Existing flat files stay in place. Historical,
+web-request and custom dataset exports keep their previous paths.
+Logs and InfluxDB writes are unchanged.
 
 ---
 

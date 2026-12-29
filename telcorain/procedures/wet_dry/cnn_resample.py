@@ -82,6 +82,7 @@ def compute_wet_mask_10min_from_30s(
     sample_size: int = 60,
     threshold: float = 0.5,
     target_rule: str = "max",
+    target_minutes: int = 10,
     fillna_dry: bool = True,
 ) -> np.ndarray:
     """Run the custom CNN on 30 s data and map the result to target timestamps.
@@ -111,9 +112,12 @@ def compute_wet_mask_10min_from_30s(
 
     df = _preprocess_keep_time(ds_30s)
 
+    # Anchor complete segments at the latest observation. A partial trailing
+    # segment would otherwise mark the newest realtime intervals dry.
+    offset = len(df) % sample_size
     # Infer probabilities per 30 min segment.
     probs = cnn_infer_only(
-        preprocessed_df=df,
+        preprocessed_df=df.iloc[offset:],
         param_dir=model_param_dir,
         num_channels=2,
         sample_size=sample_size,
@@ -125,26 +129,25 @@ def compute_wet_mask_10min_from_30s(
     n = len(df)
     n_segments = len(probs)
     expanded = np.full(n, np.nan, dtype=float)
-    max_fill = min(n, n_segments * sample_size)
+    max_fill = min(n - offset, n_segments * sample_size)
     if max_fill > 0:
-        expanded[:max_fill] = np.repeat(probs, sample_size)[:max_fill]
+        expanded[offset:offset + max_fill] = np.repeat(probs, sample_size)[:max_fill]
 
     # Convert to binary wet flags on the 30 s grid.
     wet_30s = np.where(np.isnan(expanded), np.nan, (expanded >= threshold).astype(int))
 
     # Aggregate to 10 min.
     s = pd.Series(wet_30s, index=pd.to_datetime(df["time"], utc=True))
-    # Force 10 minute boundaries; rule uses integer 0/1 so max=any wet.
+    bins = s.resample(f"{target_minutes}min", closed="right", label="right", origin="epoch")
     if target_rule == "mean":
-        s10 = s.resample("10min").mean()
-        s10 = (s10 >= 0.5).astype(float)
+        s10 = bins.mean()
+        s10 = (s10 >= 0.5).astype(float).where(s10.notna())
     else:
-        s10 = s.resample("10min").max()
+        s10 = bins.max()
 
     # Reindex to target_time exactly.
     tgt_idx = pd.to_datetime(target_time.values, utc=True)
     s10 = s10.reindex(tgt_idx)
     if fillna_dry:
-        s10 = s10.fillna(0.0)
-
-    return s10.astype(int).to_numpy()
+        return s10.fillna(0.0).astype(int).to_numpy()
+    return s10.to_numpy()

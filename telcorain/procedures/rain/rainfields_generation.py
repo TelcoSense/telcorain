@@ -2,6 +2,7 @@
 from typing import Any, Optional
 
 import numpy as np
+import pandas as pd
 import xarray as xr
 from pycomlink.spatial.interpolator import IdwKdtreeInterpolator
 from pyproj import Transformer
@@ -113,7 +114,7 @@ def generate_rainfields(
         # --------------------------------------------------------------
         # 0) Concatenate all links once and precompute geometry
         # --------------------------------------------------------------
-        ds_all = xr.concat(calc_data, dim="cml_id")
+        ds_all = xr.concat(calc_data, dim="cml_id", join="outer")
 
         interp_cfg = config["interp"]
         limits = config["limits"]
@@ -125,6 +126,10 @@ def generate_rainfields(
 
         lat_center = (ds_all.site_a_latitude + ds_all.site_b_latitude) / 2
         lon_center = (ds_all.site_a_longitude + ds_all.site_b_longitude) / 2
+
+        # xarray keeps identical coordinates scalar, including single-link runs.
+        lat_center = lat_center.broadcast_like(ds_all.cml_id)
+        lon_center = lon_center.broadcast_like(ds_all.cml_id)
 
         if use_mercator:
             x_sites, y_sites = transformer.transform(
@@ -291,27 +296,29 @@ def generate_rainfields(
         # --------------------------------------------------------------
         # 2) Time-step rainfall fields for animation
         # --------------------------------------------------------------
-        calc_data_1h = ds_all.R.resample(time="1H", label="right").mean().to_dataset()
+        ts = int(config["time"]["output_step"])
+        base_step = int(config["time"]["step"])
+        if base_step <= 0 or ts <= 0 or ts % base_step:
+            raise ValueError("output_step must be a positive multiple of step")
 
-        ts = int(config["time"]["output_step"])  # minutes
-        base_step = int(config["time"]["step"])  # minutes
-
-        if ts == 60:
-            calc_data_steps = calc_data_1h
-        elif ts > base_step:
-            calc_data_steps = (
-                ds_all.R.resample(time=f"{ts}T", label="right").mean().to_dataset()
-            )
-        elif ts == base_step:
+        if ts == base_step:
             calc_data_steps = ds_all
         else:
-            raise ValueError("Invalid value of output_step")
+            # Input timestamps mark interval ends. Never publish an unfinished
+            # bucket, since realtime advances its cursor after interpolation.
+            rates = ds_all.R.resample(
+                time=f"{ts}min", closed="right", label="right", origin="epoch"
+            ).mean()
+            first_end = ds_all.time.values[0] + np.timedelta64(ts - base_step, "m")
+            calc_data_steps = rates.sel(
+                time=slice(first_end, ds_all.time.values[-1])
+            ).to_dataset()
 
         logger.debug(
             "[%s] Interpolating spatial data for rainfall animation maps...", log_run_id
         )
 
-        z_all = calc_data_steps.R.mean(dim="channel_id").values  # (cml_id, time)
+        z_all = calc_data_steps.R.mean(dim="channel_id").transpose("cml_id", "time").values  # (cml_id, time)
         times = calc_data_steps.time.values
         min_rain = float(config["raingrids"]["min_rain_value"])
 
@@ -329,26 +336,17 @@ def generate_rainfields(
         min_rain_mm = min_rain * window_hours
 
         if hour_sum_enabled:
-            dt_hours = float(ts) / 60.0
-            z_step_mm = z_all * dt_hours  # mm/h -> mm per step
+            if hour_sum_win_min <= 0 or hour_sum_win_min % ts:
+                raise ValueError("window_minutes must be a positive multiple of output_step")
 
-            win_steps = int(round(hour_sum_win_min / ts))
-            if win_steps < 1:
-                win_steps = 1
-
-            z_hour_sum_all = np.full_like(z_step_mm, np.nan, dtype=float)
-            logger.debug(
-                "[%s] hour_sum: ts=%d min, win_steps=%d, first_valid_index=%d",
-                log_run_id,
-                ts,
-                win_steps,
-                win_steps - 1,
-            )
-
-            for j in range(win_steps - 1, z_step_mm.shape[1]):
-                z_hour_sum_all[:, j] = np.nansum(
-                    z_step_mm[:, j - win_steps + 1 : j + 1], axis=1
-                )
+            # Time-based windows cannot pull old rain across a telemetry gap.
+            # Keep windows without any observations distinct from measured zero.
+            rates = pd.DataFrame(z_all.T, index=pd.DatetimeIndex(times))
+            sums = rates.rolling(f"{hour_sum_win_min}min", min_periods=1).sum()
+            z_hour_sum_all = sums.to_numpy().T * (ts / 60.0)
+            if times.size:
+                first_full = times[0] + np.timedelta64(hour_sum_win_min - ts, "m")
+                z_hour_sum_all[:, times < first_full] = np.nan
 
             calc_data_steps["R_hour_sum"] = (("cml_id", "time"), z_hour_sum_all)
         else:
@@ -445,6 +443,8 @@ def generate_rainfields(
             # ---- hour-sum mm ----
             if hour_sum_enabled and z_hour_sum_all is not None:
                 zsum_t = z_hour_sum_all[:, i]
+                if dry_as_nan:
+                    zsum_t = np.where(zsum_t == 0, np.nan, zsum_t)
                 grid_sum = _interpolate_grid_chunked(
                     interpolator,
                     x_sites=x_sites,
@@ -510,7 +510,7 @@ def generate_rainfields(
             last_time,
         )
 
-    except BaseException as error:
+    except Exception as error:
         logger.error(
             "[%s] Error during rainfields generation: %s %s.\nCalculation aborted.",
             log_run_id,

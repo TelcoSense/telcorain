@@ -70,6 +70,7 @@ class InfluxManager:
         ips_regex: str,
         interval_str: str,
         *,
+        quality_scan: bool = False,
         include_temperature: bool = True,
     ) -> str:
         """
@@ -89,6 +90,9 @@ class InfluxManager:
         if include_temperature:
             field_filters.insert(0, 'r["_field"] == "Teplota"')
 
+        if quality_scan:
+            field_filters.append('r["_field"] == "MSE"')
+        aggregation = "last" if quality_scan else "mean"
         fields_expr = " or\n            ".join(field_filters)
 
         flux = f"""
@@ -98,7 +102,7 @@ class InfluxManager:
             {fields_expr}
         )
         |> filter(fn: (r) => r["agent_host"] =~ /^({ips_regex})$/)
-        |> aggregateWindow(every: {interval_str}, fn: mean, createEmpty: true)
+        |> aggregateWindow(every: {interval_str}, fn: {aggregation}, createEmpty: true)
         |> pivot(rowKey:["_time","agent_host"], columnKey: ["_field"], valueColumn: "_value")
         """
         return flux
@@ -115,6 +119,7 @@ class InfluxManager:
         ip_list: List[str],
         interval_str: str,
         *,
+        quality_scan: bool = False,
         include_temperature: bool = True,
         chunk_size: int = 300,
     ) -> pd.DataFrame:
@@ -147,6 +152,7 @@ class InfluxManager:
                 end_str=end_str,
                 ips_regex=ips_regex,
                 interval_str=interval_str,
+                quality_scan=quality_scan,
                 include_temperature=include_temperature,
             )
 
@@ -163,9 +169,13 @@ class InfluxManager:
                         end_str=end_str,
                         ip_list=ip_list,
                         interval_str=interval_str,
+                        quality_scan=quality_scan,
                         include_temperature=include_temperature,
                         chunk_size=chunk_size // 2,
                     )
+                if quality_scan:
+                    # A failed chunk cannot be interpreted as missing telemetry.
+                    raise
                 logger.error(
                     "Error occurred during InfluxDB read query, skipping chunk. Error: %s",
                     e,
@@ -225,6 +235,20 @@ class InfluxManager:
                 tx_series = tx_series.fillna(df["Vysilany_Vykon"])
         df["tx_power"] = np.nan if tx_series is None else tx_series
 
+        if "_measurement" in df:
+            # Several radios expose both fields. Select the field for that family.
+            for models, field in (
+                (["ceragon_ip_20", "ceragon_ip_50"], "Signal"),
+                (["ceragon_ip_10", "summit", "summit_bt", "1s10"], "PrijimanaUroven"),
+            ):
+                rows = df["_measurement"].isin(models)
+                df.loc[rows, "rx_power"] = df.loc[rows, field] if field in df else np.nan
+
+        if quality_scan:
+            for column in ("_measurement", "interface-name", "MSE"):
+                if column in df:
+                    base_cols.append(column)
+
         # Keep only relevant columns
         df = df[base_cols]
 
@@ -232,6 +256,8 @@ class InfluxManager:
         drop_cols = ["rx_power", "tx_power"]
         if include_temperature:
             drop_cols = ["temperature"] + drop_cols
+        if quality_scan and "MSE" in df:
+            drop_cols.append("MSE")
         df = df.dropna(subset=drop_cols, how="all")
 
         return df
@@ -246,6 +272,7 @@ class InfluxManager:
         rolling_values: int = None,
         compensate_historic: bool = False,
         *,
+        quality_scan: bool = False,
         include_temperature: bool = True,
     ) -> pd.DataFrame:
         """
@@ -285,6 +312,7 @@ class InfluxManager:
             end_str=end_str,
             ip_list=ips,
             interval_str=interval_str,
+            quality_scan=quality_scan,
             include_temperature=include_temperature,
             chunk_size=300,
         )

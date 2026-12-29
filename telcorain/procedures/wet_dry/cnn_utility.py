@@ -17,6 +17,9 @@ Contact: 211312@vutbr.cz
 """ Imports """
 # Import python libraries
 
+from functools import lru_cache
+from pathlib import Path
+
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -92,6 +95,24 @@ def attach_cnn_output_to_xarray(
     return ds
 
 
+@lru_cache(maxsize=2)
+def _load_inference_model(path, modified_ns, num_channels, sample_size, kernel_size,
+                          n_fc_neurons, n_conv_filters, single_output):
+    """Reuse weights across links until the selected checkpoint changes."""
+    model = cnn.cnn_class(
+        channels=num_channels,
+        sample_size=sample_size,
+        kernel_size=kernel_size,
+        n_fc_neurons=n_fc_neurons,
+        n_filters=n_conv_filters,
+        single_output=single_output,
+    )
+    model.load_state_dict(
+        torch.load(path, map_location="cpu", weights_only=True)
+    )
+    return model.eval()
+
+
 def cnn_infer_only(
     preprocessed_df: pd.DataFrame,
     param_dir: str,
@@ -156,19 +177,11 @@ def cnn_infer_only(
 
     loader = DataLoader(dataset, batch_size=batchsize, shuffle=False)
 
-    # Load the CNN model
-    model = cnn.cnn_class(
-        channels=num_channels,
-        sample_size=sample_size,
-        kernel_size=kernel_size,
-        n_fc_neurons=n_fc_neurons,
-        n_filters=n_conv_filters,
-        single_output=single_output,
+    path = Path(__file__).parent / "cnn_custom_model" / param_dir
+    model = _load_inference_model(
+        path, path.stat().st_mtime_ns, num_channels, sample_size, kernel_size,
+        n_fc_neurons, tuple(n_conv_filters), single_output,
     )
-    model.load_state_dict(
-        torch.load("telcorain/procedures/wet_dry/cnn_custom_model/" + param_dir)
-    )
-    model.eval()
 
     # Run inference
     cnn_output = []

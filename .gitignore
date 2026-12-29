@@ -29,6 +29,7 @@ configs/config.ini
 *.log.*
 
 # Output directories
+/images/
 saved_grids/
 outputs*
 _backup/

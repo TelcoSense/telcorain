@@ -236,9 +236,10 @@ def load_data_from_influxdb(
 
         # temperature is needed only when used later
         wd_cfg = config.get("wet_dry", {})
+        temp_cfg = config.get("temp", {})
         need_temperature = bool(
-            wd_cfg.get("is_temp_filtered", False)
-            or wd_cfg.get("is_temp_compensated", False)
+            temp_cfg.get("is_temp_filtered", False)
+            or temp_cfg.get("is_temp_compensated", False)
         )
 
         if realtime:
@@ -276,15 +277,13 @@ def load_data_from_influxdb(
                     except Exception:
                         pass
 
-                # Add extra warmup for 1-hour rolling sum (hour_sum feature)
+                # Flux labels buckets at their ends. Fetch enough base samples
+                # for the first output window *after* classifier warm-up.
                 hs_cfg = config.get("hour_sum", {})
-                if bool(hs_cfg.get("enabled", False)):
-                    ts = int(config["time"]["output_step"])  # minutes, e.g. 10
-                    win_min = int(hs_cfg.get("window_minutes", 60))
-                    if ts > 0 and win_min > 0:
-                        win_steps = int(round(win_min / ts))
-                        hour_sum_warmup = max(0, win_steps - 1)
-                        warmup_samples = max(int(warmup_samples or 0), hour_sum_warmup)
+                minutes = int(config["time"]["output_step"])
+                if hs_cfg.get("enabled"):
+                    minutes = int(hs_cfg.get("window_minutes", 60))
+                warmup_samples += minutes // int(config["time"]["step"])
 
                 if warmup_samples <= 0:
                     warmup_samples = None
@@ -309,14 +308,12 @@ def load_data_from_influxdb(
 
         # Determine missing IPs based on DataFrame
         present_ips = set(df["agent_host"].unique())
-        missing_links: List[int] = []
-
-        for ip in ips:
-            if ip not in present_ips:
-                for link_id, link in links.items():
-                    if link.ip_a == ip or link.ip_b == ip:
-                        missing_links.append(link_id)
-                        break
+        missing_links = [
+            cid for cid, enabled in selected_links.items()
+            if enabled and cid in links and (
+                links[cid].ip_a not in present_ips or links[cid].ip_b not in present_ips
+            )
+        ]
 
         logger.info(
             "[%s] Querying done. Got data for %d IPs (of %d selected IPs).",
@@ -327,7 +324,7 @@ def load_data_from_influxdb(
 
         return df, missing_links, ips, realtime_buffer
 
-    except BaseException as error:
+    except Exception as error:
         logger.error(
             "[%s] An unexpected error occurred during InfluxDB query: %s %s.\n"
             "Calculation thread terminated.",
@@ -379,7 +376,7 @@ def convert_to_link_datasets(
         rsl = df_rx["rx_power"].to_numpy(dtype=float)
 
         if "temperature" in df_rx.columns:
-            temperature_rx = df_rx["temperature"].fillna(0.0).to_numpy(dtype=float)
+            temperature_rx = df_rx["temperature"].to_numpy(dtype=float)
         else:
             temperature_rx = np.zeros_like(rsl, dtype=float)
 
@@ -397,7 +394,7 @@ def convert_to_link_datasets(
 
             if "temperature" in aligned_tx.columns:
                 temperature_tx = (
-                    aligned_tx["temperature"].fillna(0.0).to_numpy(dtype=float)
+                    aligned_tx["temperature"].to_numpy(dtype=float)
                 )
             else:
                 temperature_tx = np.zeros_like(tsl, dtype=float)
@@ -446,9 +443,9 @@ def convert_to_link_datasets(
         df_a = groups[ip_a]
         df_b = groups[ip_b]
 
-        # avoid pycomlink crash
-        if link.freq_a == link.freq_b:
-            link.freq_a += 1
+        # Keep the pycomlink workaround local. Mutating SQL metadata triggers
+        # spurious metadata changes and repeated quality scans.
+        freq_a = link.freq_a + 1 if link.freq_a == link.freq_b else link.freq_a
 
         ch_ab = build_channel_fast(
             link_obj=link,
@@ -463,7 +460,7 @@ def convert_to_link_datasets(
             df_rx=df_b,
             df_tx=df_a,
             channel_id="B(rx)_A(tx)",
-            freq_tx=link.freq_a,
+            freq_tx=freq_a,
         )
 
         calc_data.append(xr.concat([ch_ab, ch_ba], dim="channel_id"))

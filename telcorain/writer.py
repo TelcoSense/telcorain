@@ -1,7 +1,7 @@
-import glob
 import json
 import math
 import os
+from pathlib import Path
 from datetime import datetime, timezone
 from threading import Thread
 from typing import Optional
@@ -10,7 +10,7 @@ import numpy as np
 from influxdb_client import Point, WritePrecision
 from PIL import Image
 from pyproj import Transformer
-from shapely.geometry import Point as GeoPoint
+from shapely import contains_xy
 from shapely.geometry import shape
 from shapely.ops import transform as shp_transform
 from shapely.ops import unary_union
@@ -28,6 +28,11 @@ from telcorain.helpers import (
 )
 
 
+def realtime_product_dir(directories, product):
+    """Absolute product paths override the configured realtime root."""
+    return Path(directories.get("output_root", "images")) / directories[product]
+
+
 class Writer:
     def __init__(
         self,
@@ -38,11 +43,13 @@ class Writer:
         is_historic: bool = False,
         is_web: bool = False,
         influx_wipe_thread: Optional[Thread] = None,
+        realtime_output: bool = False,
     ):
         self.influx_man = influx_man
         self.write_influx_intensities = write_influx_intensities  # controls NORMAL 10-min influx writing only, not sum
         self.config = config
-        self.is_historic = is_historic
+        self.is_historic = is_historic or is_web
+        self.realtime_output = realtime_output and not self.is_historic
         self.influx_wipe_thread = influx_wipe_thread
 
         self.is_crop_enabled = self.config["rendering"]["is_crop_enabled"]
@@ -156,10 +163,9 @@ class Writer:
         )
 
         static_mask = np.zeros_like(bbox_mask, dtype=bool)
-        pts = np.column_stack((x_grid[bbox_mask], y_grid[bbox_mask]))
-
-        inside = [self.prep_poly.contains(GeoPoint(x, y)) for x, y in pts]
-        static_mask[bbox_mask] = inside
+        static_mask[bbox_mask] = contains_xy(
+            self.prep_poly.context, x_grid[bbox_mask], y_grid[bbox_mask]
+        )
         return static_mask
 
     # ------------------------------------------------------------------
@@ -242,6 +248,12 @@ class Writer:
         score = math.log1p(stat) / math.log1p(ref)
         return float(min(1.0, max(0.0, score)))
 
+    def _frame_dir(self, product, dt):
+        if not self.realtime_output:
+            return Path(getattr(self, product + "_dir"))
+        base = realtime_product_dir(self.config["directories"], product)
+        return base / dt.strftime("%Y-%m") / dt.strftime("%d")
+
     def _write_raingrids(
         self,
         rain_grids: list[np.ndarray],
@@ -264,23 +276,29 @@ class Writer:
                 f"max_lon={max_lon}, max_lat={max_lat}"
             )
 
+        save_web = self.config["directories"]["save_web"]
+        # A rolling batch can span several UTC days. Scan each PNG folder once.
+        existing_by_dir = {}
+
         for t in range(len(calc_dataset.time)):
             time_val = calc_dataset.time[t]
-            dt = datetime.utcfromtimestamp(dt64_to_unixtime(time_val.values))
+            dt = datetime.fromtimestamp(dt64_to_unixtime(time_val.values), timezone.utc)
             fname = dt.strftime("%Y-%m-%d_%H%M")
 
-            raw_path = f"{self.outputs_raw_dir}/{fname}.npy"
+            raw_path = self._frame_dir("outputs_raw", dt) / f"{fname}.npy"
+            web_dir = self._frame_dir("outputs_web", dt)
+            json_dir = self._frame_dir("outputs_json", dt)
+            if save_web and web_dir not in existing_by_dir:
+                web_dir.mkdir(parents=True, exist_ok=True)
+                existing_by_dir[web_dir] = {
+                    name[:15] for name in os.listdir(web_dir)
+                    if name.endswith(".png") and name[15:16] in ("_", ".")
+                }
 
-            existing_png = glob.glob(f"{self.outputs_web_dir}/{fname}_*.png")
-            existing_png += glob.glob(f"{self.outputs_web_dir}/{fname}.png")
-
-            need_raw = self.config["directories"]["save_raw"] and not os.path.exists(
-                raw_path
-            )
-            need_png = self.config["directories"]["save_web"] and (
-                len(existing_png) == 0
-            )
-            if not (need_raw or need_png):
+            need_raw = self.config["directories"]["save_raw"] and not raw_path.exists()
+            need_png = save_web and fname not in existing_by_dir[web_dir]
+            need_json = self.output_json_info and not (json_dir / f"{fname}.json").exists()
+            if not (need_raw or need_png or need_json):
                 continue
 
             grid = rain_grids[t]
@@ -296,18 +314,18 @@ class Writer:
                 overall = max(overall, self.min_if_any)
             overall_str = f"{overall:.3f}"
 
-            png_path = f"{self.outputs_web_dir}/{fname}_{overall_str}.png"
-
             if need_raw:
+                raw_path.parent.mkdir(parents=True, exist_ok=True)
                 save_ndarray_to_file(grid, raw_path)
 
             if need_png:
                 rgba = rain_to_rgba(grid)
                 rgba = np.flipud(rgba)
-                Image.fromarray(rgba, "RGBA").save(png_path)
+                Image.fromarray(rgba).save(web_dir / f"{fname}_{overall_str}.png")
+                existing_by_dir[web_dir].add(fname)
 
             if self.output_json_info:
-                self._write_json_rain_flags(calc_dataset, t, fname, overall)
+                self._write_json_flags(calc_dataset, t, fname, overall, json_dir)
 
         logger.info("[WRITE] PNGs saved.")
 
@@ -315,7 +333,9 @@ class Writer:
         if rain_grids_sum is None:
             return
 
-        os.makedirs(self.outputs_sum_dir, exist_ok=True)
+        save_web = self.config["directories"]["save_web"]
+        if not save_web and not self.output_json_info:
+            return
 
         if self.is_crop_enabled and self.static_mask is None:
             self.prep_poly, self.bbox = self._load_polygon()
@@ -336,7 +356,7 @@ class Writer:
         for i in range(n):
             t = -n + i
             time_val = calc_dataset.time[t]
-            dt = datetime.utcfromtimestamp(dt64_to_unixtime(time_val.values))
+            dt = datetime.fromtimestamp(dt64_to_unixtime(time_val.values), timezone.utc)
             fname = dt.strftime("%Y-%m-%d_%H%M")
 
             grid = rain_grids_sum[i]
@@ -344,22 +364,29 @@ class Writer:
             if self.is_crop_enabled:
                 grid = np.where(self.static_mask, grid, np.nan)
 
-            overall = self._compute_overall_intensity(grid, mode="hour_sum")
+            overall = self._compute_overall_intensity(
+                grid, mode="hour_sum",
+                window_minutes=self.config["hour_sum"].get("window_minutes", 60),
+            )
 
-            R = time_slice["R"].isel(time=i).values
+            R = time_slice["R_hour_sum"].isel(time=i).values
             any_link_wet = bool((R > 0).any())
             if any_link_wet:
                 overall = max(overall, self.min_if_any)
             overall_str = f"{overall:.3f}"
 
-            png_path = f"{self.outputs_sum_dir}/{fname}_{overall_str}.png"
+            if save_web:
+                sum_dir = self._frame_dir("outputs_sum", dt)
+                sum_dir.mkdir(parents=True, exist_ok=True)
+                png_path = sum_dir / f"{fname}_{overall_str}.png"
+                rgba = rain_to_rgba_custom(grid, self.hs_levels, self.hs_colors)
+                Image.fromarray(np.flipud(rgba)).save(png_path)
 
-            rgba = rain_to_rgba_custom(grid, self.hs_levels, self.hs_colors)
-
-            rgba = np.flipud(rgba)
-            Image.fromarray(rgba, "RGBA").save(png_path)
-
-            self._write_json_hour_sum(time_slice, i, fname, overall)
+            if self.output_json_info:
+                self._write_json_flags(
+                    time_slice, i, fname, overall,
+                    self._frame_dir("outputs_sum_json", dt), accumulated=True,
+                )
 
         logger.info("[WRITE] Hour-sum PNGs saved.")
 
@@ -367,27 +394,14 @@ class Writer:
     # JSON
     # ------------------------------------------------------------------
 
-    def _write_json_rain_flags(
-        self, calc_dataset: Dataset, t: int, fname: str, overall: float
-    ) -> None:
+    def _write_json_flags(self, calc_dataset, t, fname, overall, directory, *, accumulated=False):
         try:
-            os.makedirs(self.outputs_json_dir, exist_ok=True)
-
+            os.makedirs(directory, exist_ok=True)
             sl = calc_dataset.isel(time=t)
-            r = sl.R.values
-
-            true_ids: list[int] = []
-            if r is not None and r.size:
-                for i in range(sl.cml_id.size):
-                    cid = int(sl.cml_id.values[i])
-                    v = r[i]
-                    if v is None or np.size(v) == 0:
-                        any_rain = False
-                    else:
-                        v = np.asarray(v, dtype=float)
-                        any_rain = bool(np.isfinite(v).any() and np.nanmax(v) > 0.0)
-                    if any_rain:
-                        true_ids.append(cid)
+            values = sl["R_hour_sum" if accumulated else "R"].transpose("cml_id", ...).values
+            wet = np.isfinite(values) & (values > 0)
+            wet = wet.any(axis=tuple(range(1, wet.ndim)))
+            true_ids = sl.cml_id.values[wet].astype(int).tolist()
 
             payload = {
                 "utc": fname,
@@ -397,175 +411,59 @@ class Writer:
                 "count_total": int(sl.cml_id.size),
             }
 
-            out_path = os.path.join(self.outputs_json_dir, f"{fname}.json")
+            out_path = os.path.join(directory, f"{fname}.json")
             with open(out_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
         except Exception as e:
             logger.exception(f"[WRITE] JSON output failed for {fname}: {e}")
 
-    def _write_json_hour_sum(
-        self, calc_dataset: Dataset, t: int, fname: str, overall: float
-    ) -> None:
-        try:
-            os.makedirs(self.outputs_sum_json_dir, exist_ok=True)
-            sl = calc_dataset.isel(time=t)
-
-            if "R_hour_sum" in sl:
-                vals = sl["R_hour_sum"].values
-            else:
-                vals = sl.R.values
-
-            true_ids: list[int] = []
-            if vals is not None and np.size(vals):
-                for i in range(sl.cml_id.size):
-                    cid = int(sl.cml_id.values[i])
-                    v = vals[i]
-                    if v is None:
-                        continue
-                    v = np.asarray(v, dtype=float)
-                    if v.ndim == 0:
-                        any_rain = bool(np.isfinite(v) and v > 0.0)
-                    else:
-                        finite = np.isfinite(v)
-                        any_rain = bool(finite.any() and np.nanmax(v[finite]) > 0.0)
-                    if any_rain:
-                        true_ids.append(cid)
-
-            payload = {
-                "utc": fname,
-                "overall": float(round(overall, 4)),
-                "cml_rain_true": true_ids,
-                "count_true": int(len(true_ids)),
-                "count_total": int(sl.cml_id.size),
-            }
-
-            out_path = os.path.join(self.outputs_sum_json_dir, f"{fname}.json")
-            with open(out_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-        except Exception as e:
-            logger.exception(f"[WRITE] Hour-sum JSON output failed for {fname}: {e}")
-
     # ------------------------------------------------------------------
     # TIMESERIES WRITING
     # ------------------------------------------------------------------
 
-    def _write_timeseries_intensity_realtime(
-        self, calc_dataset: Dataset, np_since_time
-    ):
-        """Write NORMAL 10-min intensity (mm/h)."""
-        filtered = calc_dataset.where(calc_dataset.time > np_since_time).dropna(
-            dim="time", how="all"
-        )
-        if filtered.time.size == 0:
+    def _write_timeseries(self, dataset):
+        fields = {}
+        if self.write_influx_intensities:
+            fields["R"] = "rain_intensity"
+        if self.config["hour_sum"].get("write_influx_sum") and "R_hour_sum" in dataset:
+            fields["R_hour_sum"] = "rain_hour_sum"
+        if not fields:
             return
 
-        points = []
-        for c in range(filtered.cml_id.size):
-            csl = filtered.isel(cml_id=c)
-            cid = int(csl.cml_id)
+        if not self.is_historic and self.since_time.year > 1:
+            since = self.since_time
+            if since.tzinfo:
+                since = since.astimezone(timezone.utc).replace(tzinfo=None)
+            dataset = dataset.isel(time=dataset.time > np.datetime64(since))
 
-            rmean = csl.R.mean(dim="channel_id").values
-
-            for t in range(filtered.time.size):
-                ts_unix = dt64_to_unixtime(filtered.isel(time=t).time.values)
-                points.append(
-                    Point("telcorain")
-                    .tag("cml_id", cid)
-                    .field("rain_intensity", float(rmean[t]))
-                    .time(ts_unix, write_precision=WritePrecision.S)
-                )
-
-        self.influx_man.write_points(points, self.influx_man.BUCKET_OUT_CML)
-
-    def _write_timeseries_intensity_historic(self, calc_dataset: Dataset):
-        """Write NORMAL 10-min intensity (mm/h)."""
-        points = []
-        for c in range(calc_dataset.cml_id.size):
-            csl = calc_dataset.isel(cml_id=c)
-            cid = int(csl.cml_id)
-
-            rmean = csl.R.mean(dim="channel_id").values
-
-            for t in range(calc_dataset.time.size):
-                ts_unix = dt64_to_unixtime(calc_dataset.isel(time=t).time.values)
-                points.append(
-                    Point("telcorain")
-                    .tag("cml_id", cid)
-                    .field("rain_intensity", float(rmean[t]))
-                    .time(ts_unix, write_precision=WritePrecision.S)
-                )
-
-        self.influx_man.write_points(points, self.influx_man.BUCKET_OUT_CML)
-
-    def _write_timeseries_hour_sum_realtime(self, calc_dataset: Dataset, np_since_time):
-        """Write hour-sum (mm). Controlled ONLY by config [hour_sum].write_influx_sum."""
-        if not bool(self.config.get("hour_sum", {}).get("write_influx_sum", False)):
-            return
-        if "R_hour_sum" not in calc_dataset.data_vars:
-            return
-
-        filtered = calc_dataset.where(calc_dataset.time > np_since_time).dropna(
-            dim="time", how="all"
-        )
-        if "R_hour_sum" not in filtered.data_vars:
-            return
-        if filtered.time.size == 0:
-            return
-
-        points = []
-        for c in range(filtered.cml_id.size):
-            csl = filtered.isel(cml_id=c)
-            cid = int(csl.cml_id)
-
-            hs = csl["R_hour_sum"]
-            if "channel_id" in hs.dims:
-                hs = hs.mean(dim="channel_id")
-            hs_vals = hs.values
-
-            for t in range(filtered.time.size):
-                ts_unix = dt64_to_unixtime(filtered.isel(time=t).time.values)
-                v = hs_vals[t]
-                if np.isfinite(v):
+        timestamps = dataset.time.values.astype("datetime64[s]").astype(np.int64)
+        for variable, field in fields.items():
+            data = dataset[variable]
+            if "channel_id" in data.dims:
+                data = data.mean(dim="channel_id")
+            points = []
+            for cid, row in zip(dataset.cml_id.values, data.transpose("cml_id", "time").values):
+                for t in np.flatnonzero(np.isfinite(row)):
                     points.append(
                         Point("telcorain")
-                        .tag("cml_id", cid)
-                        .field("rain_hour_sum", float(v))
-                        .time(ts_unix, write_precision=WritePrecision.S)
+                        .tag("cml_id", int(cid))
+                        .field(field, float(row[t]))
+                        .time(int(timestamps[t]), write_precision=WritePrecision.S)
                     )
+            if points:
+                self.influx_man.write_points(points, self.influx_man.BUCKET_OUT_CML)
 
-        if points:
-            self.influx_man.write_points(points, self.influx_man.BUCKET_OUT_CML)
-
-    def _write_timeseries_hour_sum_historic(self, calc_dataset: Dataset):
-        """Write hour-sum (mm). Controlled ONLY by config [hour_sum].write_influx_sum."""
-        if not bool(self.config.get("hour_sum", {}).get("write_influx_sum", False)):
-            return
-        if "R_hour_sum" not in calc_dataset.data_vars:
-            return
-
-        points = []
-        for c in range(calc_dataset.cml_id.size):
-            csl = calc_dataset.isel(cml_id=c)
-            cid = int(csl.cml_id)
-
-            hs = csl["R_hour_sum"]
-            if "channel_id" in hs.dims:
-                hs = hs.mean(dim="channel_id")
-            hs_vals = hs.values
-
-            for t in range(calc_dataset.time.size):
-                ts_unix = dt64_to_unixtime(calc_dataset.isel(time=t).time.values)
-                v = hs_vals[t]
-                if np.isfinite(v):
-                    points.append(
-                        Point("telcorain")
-                        .tag("cml_id", cid)
-                        .field("rain_hour_sum", float(v))
-                        .time(ts_unix, write_precision=WritePrecision.S)
-                    )
-
-        if points:
-            self.influx_man.write_points(points, self.influx_man.BUCKET_OUT_CML)
+    def write_historic_run(self, calculation):
+        """Keep only one batch of interpolated grids in memory."""
+        calculation.run(
+            historic_flush_every=int(self.config["historic"].get("flush_every_timesteps", 24)),
+            historic_flush_callback=self.push_results,
+        )
+        if not calculation.results_streamed:
+            self.push_results(
+                calculation.rain_grids, calculation.x_grid, calculation.y_grid,
+                calculation.calc_data_steps, calculation.rain_grids_sum,
+            )
 
     # ------------------------------------------------------------------
     # PUBLIC API
@@ -602,6 +500,8 @@ class Writer:
 
                 calc_dataset = calc_dataset.sel(time=slice(req_start_utc, None))
                 keep_len = calc_dataset.sizes["time"]
+                if not keep_len:
+                    return
                 rain_grids = rain_grids[-keep_len:]
                 if rain_grids_sum is not None:
                     rain_grids_sum = rain_grids_sum[-keep_len:]
@@ -617,29 +517,12 @@ class Writer:
                     calc_dataset = calc_dataset.isel(time=slice(-m, None))
                     rain_grids = rain_grids[-m:]
 
-            # ensure dirs
-            if self.config["directories"]["save_web"]:
-                os.makedirs(self.outputs_web_dir, exist_ok=True)
-            if self.config["directories"]["save_raw"]:
-                os.makedirs(self.outputs_raw_dir, exist_ok=True)
-            if self.output_json_info:
-                os.makedirs(self.outputs_json_dir, exist_ok=True)
-
             # write PNGs
             self._write_raingrids(rain_grids, x_grid, y_grid, calc_dataset)
 
             if self.config["hour_sum"]["enabled"] and rain_grids_sum is not None:
                 self._write_sum_raingrids(rain_grids_sum, x_grid, y_grid, calc_dataset)
 
-            # write timeseries
-            if self.is_historic:
-                if self.write_influx_intensities:
-                    self._write_timeseries_intensity_historic(calc_dataset)
-                self._write_timeseries_hour_sum_historic(calc_dataset)
-            else:
-                np_since = np.datetime64(self.since_time)
-                if self.write_influx_intensities:
-                    self._write_timeseries_intensity_realtime(calc_dataset, np_since)
-                self._write_timeseries_hour_sum_realtime(calc_dataset, np_since)
+            self._write_timeseries(calc_dataset)
         finally:
             self.influx_man.is_manager_locked = False
