@@ -267,7 +267,11 @@ Czech rain gauges or radar.
 python run_cli.py
 ```
 
-Optional first run with the retention window:
+Use the configured `startup_window` for the first calculation, then continue realtime processing.
+With InfluxDB writes enabled, this first pass writes every available value from
+the earliest complete output interval through the last complete interval.
+Running it again can rewrite points for the same timestamps. Normal startup
+only writes the latest repetition interval, then follows the realtime cursor.
 
 ```bash
 python run_cli.py --first

@@ -38,7 +38,7 @@ class InfluxManager:
         self.qapi: QueryApi = self.client.query_api()
 
         self.options = WriteOptions(
-            batch_size=8,
+            batch_size=5000,
             flush_interval=8,
             jitter_interval=0,
             retry_interval=1000,

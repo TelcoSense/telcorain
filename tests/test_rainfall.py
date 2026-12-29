@@ -89,6 +89,48 @@ class RainfallTests(unittest.TestCase):
             self.assertEqual(payload["cml_rain_true"], [1])
             self.assertEqual([len(c.args[0]) for c in db.write_points.call_args_list], [2, 1])
 
+    def test_first_writes_all_closed_intervals_then_realtime_uses_cutoff(self):
+        from run_cli import TelcorainCLI
+
+        cli = TelcorainCLI.__new__(TelcorainCLI)
+        cli.config = self.cfg
+        cli.config["setting"]["write_influx_intensities"] = True
+        cli.config["hour_sum"]["write_influx_sum"] = False
+        cli.config["time"].update(step=5, output_step=10)
+        cli.influx_man = Mock()
+        cli.logger = Mock()
+        cli._print_init_log_info = Mock()
+        cli._load_realtime_metadata = Mock(return_value={})
+        cli._cleanup_old_files = Mock(return_value=(0, 0))
+        now = datetime(2025, 1, 1, 0, 45, tzinfo=timezone.utc)
+        cli._get_times = Mock(return_value=(now, now, now.replace(minute=35)))
+        samples = link(range(5, 46, 5), range(1, 10))
+        grids, sums, ds, x, y, *_ = generate_rainfields([samples], self.cfg, [])
+        calc = Mock(last_time=None, rain_grids=grids, rain_grids_sum=sums,
+                    calc_data_steps=ds, x_grid=x, y_grid=y)
+        write = cli.influx_man.write_points
+
+        def timestamps():
+            return [int(point.to_line_protocol().split()[-1])
+                    for call in write.call_args_list for point in call.args[0]]
+
+        expected = [int(now.replace(minute=m).timestamp()) for m in (10, 20, 30, 40)]
+        with patch("run_cli.Calculation", return_value=calc), \
+                patch.object(Writer, "_write_raingrids"), \
+                patch.object(Writer, "_write_sum_raingrids"), \
+                patch.object(Writer, "INFLUX_BATCH_SIZE", 3):
+            cli._run_single_start("7d")
+            self.assertEqual(timestamps(), expected)
+            self.assertEqual([len(c.args[0]) for c in write.call_args_list], [3, 1])
+            write.reset_mock()
+            writer = Writer(cli.influx_man, True, self.cfg, realtime_output=True)
+            cli._run_iteration(calc, "4h", writer)
+            self.assertEqual(timestamps(), expected[-1:])
+            write.reset_mock()
+            calc.last_time = ds.time.values[1]
+            cli._run_iteration(calc, "4h", writer)
+            self.assertEqual(timestamps(), expected[2:])
+
     def test_failed_realtime_iteration_clears_previous_results(self):
         calc = Calculation(Mock(), {}, {}, self.cfg)
         calc.rain_grids = [np.ones((2, 2))]

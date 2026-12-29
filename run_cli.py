@@ -127,7 +127,7 @@ class TelcorainCLI:
             selection=selected_links,
             config=self.config,
         )
-        self._run_iteration(calculation, realtime_timewindow=realtime_window)
+        self._run_iteration(calculation, realtime_timewindow=realtime_window, backfill=True)
 
     def _run_realtime_loop(self) -> None:
         """Main infinite realtime loop."""
@@ -170,6 +170,8 @@ class TelcorainCLI:
         calculation: Calculation,
         realtime_timewindow: str,
         writer: Writer | None = None,
+        *,
+        backfill: bool = False,
     ) -> None:
         """Run a single realtime iteration."""
         current_time, next_time, since_time = self._get_times()
@@ -185,8 +187,11 @@ class TelcorainCLI:
                 "Cleanup: removed %d files, kept %d files", removed_files, kept_files
             )
 
-        # After startup, write every newly computed interval even after a delay.
-        if calculation.last_time is not None:
+        # --first already contains only closed intervals. Include the earliest
+        # one too, since the writer treats a timestamp cutoff as exclusive.
+        if backfill:
+            since_time = None
+        elif calculation.last_time is not None:
             since_time = calculation.last_time.astype("datetime64[us]").item()
 
         # Fetch data and run calculation

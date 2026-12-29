@@ -34,6 +34,8 @@ def realtime_product_dir(directories, product):
 
 
 class Writer:
+    INFLUX_BATCH_SIZE = 5000
+
     def __init__(
         self,
         influx_man,
@@ -450,6 +452,9 @@ class Writer:
                         .field(field, float(row[t]))
                         .time(int(timestamps[t]), write_precision=WritePrecision.S)
                     )
+                    if len(points) == self.INFLUX_BATCH_SIZE:
+                        self.influx_man.write_points(points, self.influx_man.BUCKET_OUT_CML)
+                        points = []
             if points:
                 self.influx_man.write_points(points, self.influx_man.BUCKET_OUT_CML)
 
